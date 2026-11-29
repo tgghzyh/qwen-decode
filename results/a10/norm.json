@@ -1,0 +1,1 @@
+{"width":896,"warmup_per_variant":100,"iterations_per_round":1000,"rounds":11,"unfused_median_us":5.1771,"fused_median_us":3.409957,"max_reference_abs_error":2.9602335e-07}

@@ -1,0 +1,9 @@
+/build*/
+/models/
+/runs/
+/.venv*/
+__pycache__/
+*.py[cod]
+*.qd
+*.safetensors
+*.f32

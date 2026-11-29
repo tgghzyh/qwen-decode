@@ -1,0 +1,2 @@
+{"case": "checkpoint", "backend": "cuda", "mode": "fused", "positions": 258, "vocab": 151936, "max_abs_error": 0.00013184547424316406, "worst_position": 3, "worst_token_id": 45449, "atol": 0.001, "rtol": 0.0001, "greedy_match": true, "fast_prompt_greedy_match": true}
+{"case": "checkpoint", "backend": "cuda", "mode": "unfused", "positions": 258, "vocab": 151936, "max_abs_error": 0.00013184547424316406, "worst_position": 3, "worst_token_id": 45449, "atol": 0.001, "rtol": 0.0001, "greedy_match": true, "fast_prompt_greedy_match": true}
