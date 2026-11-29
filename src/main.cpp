@@ -18,7 +18,7 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 struct Options {
-    std::string weights, backend = "cpu", dump;
+    std::string weights, backend = "cpu", matvec = "auto", dump;
     std::vector<int> tokens;
     int generate = 1, capacity = 0, repeats = 1;
     bool fused = true, benchmark = false, project_all = false;
@@ -43,6 +43,7 @@ Options parse(int argc, char** argv) {
         std::string v = argv[i];
         if (key == "--model") o.weights = v;
         else if (key == "--backend") o.backend = v;
+        else if (key == "--matvec") o.matvec = v;
         else if (key == "--generate") o.generate = nonnegative(v);
         else if (key == "--context") {
             o.capacity = nonnegative(v);
@@ -62,6 +63,8 @@ Options parse(int argc, char** argv) {
         } else throw std::invalid_argument("unknown option: " + key);
     }
     if (o.weights.empty() || o.tokens.empty()) throw std::invalid_argument("--model and --tokens are required");
+    if (o.matvec != "auto" && o.matvec != "native")
+        throw std::invalid_argument("--matvec must be auto or native");
     auto steps = static_cast<std::int64_t>(o.tokens.size()) + std::max(o.generate - 1, 0);
     if (steps > std::numeric_limits<int>::max()) throw std::invalid_argument("sequence too long");
     if (!o.capacity) o.capacity = static_cast<int>(steps);
@@ -115,7 +118,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "qwen-decode --model PATH --tokens ID[,ID...]|- [--backend cpu|cuda] "
                          "[--generate N] [--context N] [--unfused] [--logits FILE] "
-                         "[--project-all] [--benchmark --repeat N]\n";
+                         "[--project-all] [--matvec auto|native] [--benchmark --repeat N]\n";
             return 0;
         }
         auto o = parse(argc, argv);
@@ -125,9 +128,10 @@ int main(int argc, char** argv) {
         std::unique_ptr<qd::Backend> backend;
         if (o.backend == "cpu") backend = qd::make_cpu();
 #ifdef QD_CUDA
-        else if (o.backend == "cuda") backend = qd::make_cuda();
+        else if (o.backend == "cuda") backend = qd::make_cuda(o.matvec == "native");
 #endif
         else throw std::invalid_argument("backend unavailable: " + o.backend);
+        const auto free_before = o.benchmark ? backend->free_device_bytes() : 0;
         qd::Model model(*backend, o.weights, o.capacity, o.fused);
         for (int id : o.tokens) if (id >= model.vocab_size()) throw std::invalid_argument("token outside vocabulary");
         std::ofstream dump;
@@ -137,6 +141,7 @@ int main(int argc, char** argv) {
         }
         backend->sync();
         if (o.benchmark) run(model, o, nullptr);
+        const auto free_warm = o.benchmark ? backend->free_device_bytes() : 0;
         Sample last;
         std::vector<double> ttft, itl;
         for (int r = 0; r < o.repeats; ++r) {
@@ -162,6 +167,8 @@ int main(int argc, char** argv) {
         if (o.benchmark) {
             std::cout << ",\"ttft_ms\":"; array(ttft);
             std::cout << ",\"itl_ms\":"; array(itl);
+            if (free_before && free_warm && free_before >= free_warm)
+                std::cout << ",\"device_free_delta_bytes\":" << free_before - free_warm;
         }
         std::cout << "}\n";
         return 0;

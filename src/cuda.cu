@@ -1,7 +1,10 @@
 #include "qd/backend.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#ifdef QD_CUBLAS
 #include <cublas_v2.h>
+#endif
 #include <algorithm>
 #include <limits>
 #include <stdexcept>
@@ -17,11 +20,13 @@ void check(cudaError_t status, const char* operation) {
         throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
 }
 
+#ifdef QD_CUBLAS
 void check_blas(cublasStatus_t status, const char* operation) {
     if (status != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error(std::string(operation) + " failed (cuBLAS status " +
                                  std::to_string(static_cast<int>(status)) + ")");
 }
+#endif
 
 std::size_t bytes(std::size_t n) {
     if (n > std::numeric_limits<std::size_t>::max() / sizeof(float))
@@ -35,7 +40,9 @@ int blocks(std::size_t n, int items_per_block = kernels::threads) {
 }
 
 class CudaBackend final : public Backend {
+#ifdef QD_CUBLAS
     cublasHandle_t handle_{};
+#endif
     Ptr scores_ = nullptr;
     std::size_t score_capacity_ = 0;
 
@@ -49,10 +56,16 @@ class CudaBackend final : public Backend {
     }
 
 public:
-    CudaBackend() { check_blas(cublasCreate(&handle_), "cublasCreate"); }
+    explicit CudaBackend([[maybe_unused]] bool native_matvec) {
+#ifdef QD_CUBLAS
+        if (!native_matvec) check_blas(cublasCreate(&handle_), "cublasCreate");
+#endif
+    }
     ~CudaBackend() override {
         release(scores_);
-        cublasDestroy(handle_);
+#ifdef QD_CUBLAS
+        if (handle_) cublasDestroy(handle_);
+#endif
     }
 
     Ptr alloc(std::size_t n) override {
@@ -62,7 +75,10 @@ public:
     }
     void release(Ptr p) noexcept override { if (p) cudaFree(p); }
     void upload(Ptr dst, const float* host, std::size_t n) override {
-        check(cudaMemcpy(dst, host, bytes(n), cudaMemcpyHostToDevice), "upload");
+        upload_bytes(dst, host, bytes(n));
+    }
+    void upload_bytes(void* dst, const void* host, std::size_t byte_count) override {
+        check(cudaMemcpy(dst, host, byte_count, cudaMemcpyHostToDevice), "upload");
     }
     void download(float* host, const float* src, std::size_t n) override {
         check(cudaMemcpy(host, src, bytes(n), cudaMemcpyDeviceToHost), "download");
@@ -71,14 +87,67 @@ public:
         check(cudaMemcpyAsync(dst, src, bytes(n), cudaMemcpyDeviceToDevice), "device copy");
     }
     void sync() override { check(cudaStreamSynchronize(nullptr), "synchronize"); }
+    std::size_t free_device_bytes() override {
+        std::size_t available = 0, total = 0;
+        check(cudaMemGetInfo(&available, &total), "query free device memory");
+        return available;
+    }
 
     void linear(Ptr out, const float* x, const float* weight, const float* bias,
                 int in, int out_dim) override {
-        // Row-major [out_dim, in] is column-major [in, out_dim] transposed.
-        const float alpha = 1, beta = 0;
-        check_blas(cublasSgemv(handle_, CUBLAS_OP_T, in, out_dim, &alpha, weight, in,
-                              x, 1, &beta, out, 1), "cublasSgemv");
-        if (bias) add(out, out, bias, out_dim);
+#ifdef QD_CUBLAS
+        if (handle_) {
+            // Row-major [out_dim, in] is column-major [in, out_dim] transposed.
+            const float alpha = 1, beta = 0;
+            check_blas(cublasSgemv(handle_, CUBLAS_OP_T, in, out_dim, &alpha, weight, in,
+                                  x, 1, &beta, out, 1), "cublasSgemv");
+            if (bias) add(out, out, bias, out_dim);
+            return;
+        }
+#endif
+        const int grid = blocks(out_dim, kernels::threads / 32);
+        kernels::packed_matvec<<<grid, kernels::threads>>>(
+            out, x, weight, nullptr, bias, out_dim, in);
+        check(cudaGetLastError(), "native FP32 matvec");
+    }
+    void packed_linear(Ptr out, const float* x, const Matrix& w, const float* bias) override {
+        const int grid = blocks(w.rows, kernels::threads / 32);
+        switch (w.type) {
+        case MatrixType::F32:
+            linear(out, x, static_cast<const float*>(w.data), bias, w.cols, w.rows);
+            return;
+        case MatrixType::F16:
+            kernels::packed_matvec<<<grid, kernels::threads>>>(
+                out, x, static_cast<const __half*>(w.data), nullptr, bias, w.rows, w.cols);
+            break;
+        case MatrixType::I8:
+            kernels::packed_matvec<<<grid, kernels::threads>>>(
+                out, x, static_cast<const signed char*>(w.data), w.scales, bias, w.rows, w.cols);
+            break;
+        default:
+            throw std::invalid_argument("Unsupported CUDA matrix format");
+        }
+        check(cudaGetLastError(), "packed matvec");
+    }
+    void embedding(Ptr out, const Matrix& w, int token) override {
+        const std::size_t offset = static_cast<std::size_t>(token) * w.cols;
+        const int grid = blocks(w.cols);
+        switch (w.type) {
+        case MatrixType::F32:
+            copy(out, static_cast<const float*>(w.data) + offset, w.cols);
+            return;
+        case MatrixType::F16:
+            kernels::unpack_row<<<grid, kernels::threads>>>(
+                out, static_cast<const __half*>(w.data) + offset, nullptr, w.cols);
+            break;
+        case MatrixType::I8:
+            kernels::unpack_row<<<grid, kernels::threads>>>(
+                out, static_cast<const signed char*>(w.data) + offset, w.scales + token, w.cols);
+            break;
+        default:
+            throw std::invalid_argument("Unsupported CUDA embedding format");
+        }
+        check(cudaGetLastError(), "embedding lookup");
     }
     void rms(Ptr out, const float* x, const float* weight, int n, float eps) override {
         kernels::normalize<false><<<1, kernels::threads>>>(out, nullptr, x, nullptr, weight, n, eps);
@@ -118,6 +187,8 @@ public:
 };
 } // namespace
 
-std::unique_ptr<Backend> make_cuda() { return std::make_unique<CudaBackend>(); }
+std::unique_ptr<Backend> make_cuda(bool native_matvec) {
+    return std::make_unique<CudaBackend>(native_matvec);
+}
 
 } // namespace qd

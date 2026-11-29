@@ -10,6 +10,83 @@ __device__ float warp_sum(float x) {
     return x;
 }
 
+template<class T>
+__device__ float scalar_dot(const T* row, const float* x, int cols, int lane) {
+    float dot = 0;
+    for (size_t c = lane; c < cols; c += 32)
+        dot = fmaf(static_cast<float>(row[c]), x[c], dot);
+    return dot;
+}
+
+__device__ float packed_dot(const __half* row, const float* x, int cols, int lane) {
+    if ((cols % 2) || (reinterpret_cast<size_t>(x) % alignof(float2)) ||
+        (reinterpret_cast<size_t>(row) % alignof(__half2)))
+        return scalar_dot(row, x, cols, lane);
+
+    const auto* weights = reinterpret_cast<const __half2*>(row);
+    const auto* inputs = reinterpret_cast<const float2*>(x);
+    float dot = 0;
+    for (size_t j = lane; j < cols / 2; j += 32) {
+        const float2 w = __half22float2(weights[j]), v = inputs[j];
+        dot = fmaf(w.x, v.x, dot);
+        dot = fmaf(w.y, v.y, dot);
+    }
+    return dot;
+}
+
+template<class Vec, class T>
+__device__ float dot_four(const T* row, const float* x, int cols, int lane) {
+    if ((cols % 4) || (reinterpret_cast<size_t>(x) % alignof(float4)) ||
+        (reinterpret_cast<size_t>(row) % alignof(Vec)))
+        return scalar_dot(row, x, cols, lane);
+
+    const auto* weights = reinterpret_cast<const Vec*>(row);
+    const auto* inputs = reinterpret_cast<const float4*>(x);
+    float dot = 0;
+    for (size_t j = lane; j < cols / 4; j += 32) {
+        const Vec w = weights[j];
+        const float4 v = inputs[j];
+        dot = fmaf(static_cast<float>(w.x), v.x, dot);
+        dot = fmaf(static_cast<float>(w.y), v.y, dot);
+        dot = fmaf(static_cast<float>(w.z), v.z, dot);
+        dot = fmaf(static_cast<float>(w.w), v.w, dot);
+    }
+    return dot;
+}
+
+__device__ float packed_dot(const signed char* row, const float* x, int cols, int lane) {
+    return dot_four<char4>(row, x, cols, lane);
+}
+
+__device__ float packed_dot(const float* row, const float* x, int cols, int lane) {
+    return dot_four<float4>(row, x, cols, lane);
+}
+
+// A warp owns one output row. A symmetric INT8 row has one scale, so
+// dequantization can be applied to the FP32 dot product before adding bias.
+template<class T>
+__global__ void packed_matvec(float* out, const float* x, const T* data,
+                              const float* scales, const float* bias, int rows, int cols) {
+    const int lane = threadIdx.x % 32;
+    const size_t first = (blockIdx.x * (size_t)blockDim.x + threadIdx.x) / 32;
+    const size_t stride = gridDim.x * (size_t)blockDim.x / 32;
+    for (size_t r = first; r < rows; r += stride) {
+        const float dot = warp_sum(packed_dot(data + r * cols, x, cols, lane));
+        if (lane == 0) {
+            const float value = scales ? dot * scales[r] : dot;
+            out[r] = bias ? value + bias[r] : value;
+        }
+    }
+}
+
+template<class T>
+__global__ void unpack_row(float* out, const T* row, const float* scale, int cols) {
+    const float multiplier = scale ? *scale : 1.0f;
+    for (size_t c = blockIdx.x * (size_t)blockDim.x + threadIdx.x; c < cols;
+         c += gridDim.x * (size_t)blockDim.x)
+        out[c] = static_cast<float>(row[c]) * multiplier;
+}
+
 template<bool maximum>
 __device__ float block_reduce(float x) {
     __shared__ float partial[threads / 32];

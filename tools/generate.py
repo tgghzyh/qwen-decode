@@ -25,7 +25,7 @@ def main():
             return_dict=False,
         )
     else:
-        ids = tokenizer.encode(args.prompt, add_special_tokens=False)
+        ids = tokenizer.encode(args.prompt, add_special_tokens=True)
     if not ids:
         parser.error("prompt must produce at least one token")
     command = [str(args.engine.resolve()), "--model", str(args.model), "--backend", args.backend,

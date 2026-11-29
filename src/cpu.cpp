@@ -3,11 +3,55 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <memory>
 #include <vector>
 
 namespace qd {
 namespace {
+
+// Read through bytes: a packed row need not begin at float alignment.
+float half_weight(const unsigned char* data, std::size_t index) {
+    std::uint16_t bits;
+    std::memcpy(&bits, data + 2 * index, sizeof(bits));
+    const unsigned exponent = (bits >> 10) & 31;
+    const unsigned fraction = bits & 1023;
+    if (exponent == 0) {
+        // A half subnormal is exactly fraction * 2^-24 in binary32.
+        const float value = static_cast<float>(fraction) * 0x1p-24f;
+        return (bits & 0x8000) ? -value : value;
+    }
+    const std::uint32_t sign = static_cast<std::uint32_t>(bits & 0x8000) << 16;
+    const std::uint32_t wide_exp = exponent == 31 ? 255 : exponent + 112;
+    const std::uint32_t wide_bits = sign | (wide_exp << 23) | (fraction << 13);
+    float value;
+    std::memcpy(&value, &wide_bits, sizeof(value));
+    return value;
+}
+
+float int8_weight(const unsigned char* data, std::size_t index) {
+    const int byte = data[index];
+    return static_cast<float>(byte < 128 ? byte : byte - 256);
+}
+
+template <float (*read_weight)(const unsigned char*, std::size_t)>
+void compressed_linear(Ptr out, const float* x, const Matrix& w, const float* bias) {
+    const auto* data = static_cast<const unsigned char*>(w.data);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (static_cast<std::size_t>(w.rows) * w.cols >= 262144)
+#endif
+    for (int row = 0; row < w.rows; ++row) {
+        const auto offset = static_cast<std::size_t>(row) * w.cols;
+        float sum = 0;
+#ifdef _OPENMP
+#pragma omp simd reduction(+ : sum)
+#endif
+        for (int j = 0; j < w.cols; ++j) sum += read_weight(data, offset + j) * x[j];
+        if (w.scales) sum *= w.scales[row];
+        out[row] = sum + (bias ? bias[row] : 0.0f);
+    }
+}
 
 float dot(const float* x, const float* y, int n) {
     float sum = 0;
@@ -32,6 +76,9 @@ public:
     Ptr alloc(std::size_t n) override { return new float[n]; }
     void release(Ptr p) noexcept override { delete[] p; }
     void upload(Ptr dst, const float* src, std::size_t n) override { std::copy_n(src, n, dst); }
+    void upload_bytes(void* dst, const void* src, std::size_t bytes) override {
+        std::memcpy(dst, src, bytes);
+    }
     void download(float* dst, const float* src, std::size_t n) override { std::copy_n(src, n, dst); }
     void copy(Ptr dst, const float* src, std::size_t n) override { std::copy_n(src, n, dst); }
     void sync() override {}
@@ -44,6 +91,30 @@ public:
         for (int row = 0; row < out_dim; ++row) {
             const float* weights = w + static_cast<std::size_t>(row) * in;
             out[row] = dot(weights, x, in) + (bias ? bias[row] : 0.0f);
+        }
+    }
+
+    void packed_linear(Ptr out, const float* x, const Matrix& w, const float* bias) override {
+        switch (w.type) {
+        case MatrixType::F32: linear(out, x, static_cast<const float*>(w.data), bias, w.cols, w.rows); break;
+        case MatrixType::F16: compressed_linear<half_weight>(out, x, w, bias); break;
+        case MatrixType::I8: compressed_linear<int8_weight>(out, x, w, bias); break;
+        }
+    }
+
+    void embedding(Ptr out, const Matrix& w, int token) override {
+        const auto offset = static_cast<std::size_t>(token) * w.cols;
+        const auto* data = static_cast<const unsigned char*>(w.data);
+        switch (w.type) {
+        case MatrixType::F32:
+            copy(out, static_cast<const float*>(w.data) + offset, w.cols);
+            break;
+        case MatrixType::F16:
+            for (int j = 0; j < w.cols; ++j) out[j] = half_weight(data, offset + j);
+            break;
+        case MatrixType::I8:
+            for (int j = 0; j < w.cols; ++j) out[j] = int8_weight(data, offset + j) * w.scales[token];
+            break;
         }
     }
 
