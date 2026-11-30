@@ -42,6 +42,16 @@ int blocks(std::size_t n, int items_per_block = kernels::threads) {
 class CudaBackend final : public Backend {
 #ifdef QD_CUBLAS
     cublasHandle_t handle_{};
+    Ptr gemm_workspace_ = nullptr;
+    std::size_t gemm_capacity_ = 0;
+
+    void reserve_gemm_workspace(std::size_t count) {
+        if (count <= gemm_capacity_) return;
+        Ptr next = alloc(count);
+        release(gemm_workspace_);
+        gemm_workspace_ = next;
+        gemm_capacity_ = count;
+    }
 #endif
     Ptr scores_ = nullptr;
     std::size_t score_capacity_ = 0;
@@ -64,6 +74,7 @@ public:
     ~CudaBackend() override {
         release(scores_);
 #ifdef QD_CUBLAS
+        release(gemm_workspace_);
         if (handle_) cublasDestroy(handle_);
 #endif
     }
@@ -128,6 +139,58 @@ public:
             throw std::invalid_argument("Unsupported CUDA matrix format");
         }
         check(cudaGetLastError(), "packed matvec");
+    }
+    void packed_linear_batch(Ptr out, const float* x, const Matrix& w,
+                             const float* bias, int batch) override {
+#ifdef QD_CUBLAS
+        const float alpha = 1, beta = 0;
+        const auto count = static_cast<std::size_t>(batch) * w.rows;
+        // Column-major views compute W^T X, with one output column per token.
+        if (handle_ && batch > 1 && w.type == MatrixType::F32) {
+            check_blas(cublasSgemm(handle_, CUBLAS_OP_T, CUBLAS_OP_N, w.rows, batch,
+                                   w.cols, &alpha, static_cast<const float*>(w.data), w.cols,
+                                   x, w.cols, &beta, out, w.rows), "FP32 batched projection");
+            if (bias) {
+                kernels::add_row_bias<<<blocks(count), kernels::threads>>>(out, bias, w.rows, count);
+                check(cudaGetLastError(), "batched projection bias");
+            }
+            return;
+        }
+        if (handle_ && batch > 1 && w.type == MatrixType::F16 &&
+            batch <= std::numeric_limits<int>::max() / 2) {
+            const auto inputs = static_cast<std::size_t>(batch) * w.cols;
+            // Two half rows per input occupy one float of storage per element.
+            // Both dot products share each K-block GEMM and accumulate in FP32.
+            reserve_gemm_workspace(inputs + 2 * count + batch);
+            auto* parts = reinterpret_cast<__half*>(gemm_workspace_);
+            Ptr products = gemm_workspace_ + inputs;
+            Ptr exponents = products + 2 * count;
+            kernels::split_half_rows<<<blocks(batch, 1), kernels::threads>>>(
+                parts, exponents, x, w.cols, batch);
+            check(cudaGetLastError(), "split FP32 activation rows");
+            cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+            // Bound K accumulation depth, independently summing partial results in FP32.
+            const auto* weights = static_cast<const __half*>(w.data);
+            for (int offset = 0; offset < w.cols;) {
+                int width = std::min(1024, w.cols - offset);
+                const float* beta_part = offset == 0 ? &beta : &alpha;
+                status = cublasGemmEx(handle_, CUBLAS_OP_T, CUBLAS_OP_N,
+                    w.rows, 2 * batch, width, &alpha, weights + offset, CUDA_R_16F, w.cols,
+                    parts + offset, CUDA_R_16F, w.cols, beta_part, products, CUDA_R_32F, w.rows,
+                    CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                if (status != CUBLAS_STATUS_SUCCESS) break;
+                offset += width;
+            }
+            if (status != CUBLAS_STATUS_NOT_SUPPORTED && status != CUBLAS_STATUS_ARCH_MISMATCH) {
+                check_blas(status, "FP16 batched projection");
+                kernels::combine_half_rows<<<blocks(count), kernels::threads>>>(
+                    out, products, exponents, bias, w.rows, count);
+                check(cudaGetLastError(), "combine FP16 batched projection");
+                return;
+            }
+        }
+#endif
+        Backend::packed_linear_batch(out, x, w, bias, batch);
     }
     void embedding(Ptr out, const Matrix& w, int token) override {
         const std::size_t offset = static_cast<std::size_t>(token) * w.cols;

@@ -178,6 +178,7 @@ struct Model::Impl {
     Storage storage;
     Config c{};
     int capacity;
+    int chunk;
     bool fused;
     int pos = 0;
     Matrix embedding, head;
@@ -186,13 +187,17 @@ struct Model::Impl {
     Ptr hidden, norm, query, context, branch, sum, gate, up, logits;
     std::vector<float> host_logits;
 
-    Impl(Backend& backend, const std::string& path, int capacity, bool fused)
+    Impl(Backend& backend, const std::string& path, int capacity, bool fused, int prefill_chunk)
         : backend(backend), storage(backend), capacity(capacity), fused(fused) {
         Reader reader(path, backend, storage);
         c = reader.config();
         if (capacity <= 0 || capacity > c.max_pos)
             throw std::invalid_argument("Context capacity is outside the model's position limit");
+        if (prefill_chunk <= 0)
+            throw std::invalid_argument("Prefill chunk must be positive");
         const int h = c.hidden, k = c.kv_dim(), i = c.intermediate;
+        // The contiguous elementwise kernels take an int element count.
+        chunk = std::min({capacity, prefill_chunk, std::numeric_limits<int>::max() / std::max(h, i)});
         const auto kv_cache_size = product(capacity, k);
         embedding = reader.matrix(c.type, c.vocab, h);
         layers.reserve(c.layers);
@@ -216,62 +221,108 @@ struct Model::Impl {
         }
         final_norm = reader.tensor(h);
         head = c.tied ? embedding : reader.matrix(c.type, c.vocab, h);
-        hidden = storage.allocate(h);
-        norm = storage.allocate(h);
-        query = storage.allocate(h);
-        context = storage.allocate(h);
-        branch = storage.allocate(h);
-        sum = storage.allocate(h);
-        gate = storage.allocate(i);
-        up = storage.allocate(i);
+        const auto hidden_elements = product(chunk, h);
+        const auto intermediate_elements = product(chunk, i);
+        hidden = storage.allocate(hidden_elements);
+        norm = storage.allocate(hidden_elements);
+        query = storage.allocate(hidden_elements);
+        context = storage.allocate(hidden_elements);
+        branch = storage.allocate(hidden_elements);
+        sum = storage.allocate(hidden_elements);
+        gate = storage.allocate(intermediate_elements);
+        up = storage.allocate(intermediate_elements);
         logits = storage.allocate(c.vocab);
         host_logits.resize(c.vocab);
     }
 
-    void forward(int token, bool need_logits) {
-        if (token < 0 || token >= c.vocab) throw std::out_of_range("Token outside vocabulary");
-        if (pos >= capacity) throw std::out_of_range("KV cache capacity exceeded");
+    void validate(const int* tokens, std::size_t count) const {
+        if (!count) throw std::invalid_argument("Prompt must contain at least one token");
+        if (count > static_cast<std::size_t>(capacity - pos))
+            throw std::out_of_range("KV cache capacity exceeded");
+        for (std::size_t j = 0; j < count; ++j) {
+            if (tokens[j] < 0 || tokens[j] >= c.vocab)
+                throw std::out_of_range("Token outside vocabulary");
+        }
+    }
+
+    void forward(const int* tokens, int rows, int first_position) {
         const int h = c.hidden, i = c.intermediate, k = c.kv_dim();
-        const auto offset = static_cast<std::size_t>(pos) * k;
-        backend.embedding(hidden, embedding, token);
+        const auto offset = static_cast<std::size_t>(first_position) * k;
+        auto project = [&](Ptr out, const float* in, const Matrix& weight, const float* bias = nullptr) {
+            if (rows == 1) backend.packed_linear(out, in, weight, bias);
+            else backend.packed_linear_batch(out, in, weight, bias, rows);
+        };
+        for (int r = 0; r < rows; ++r)
+            backend.embedding(hidden + r * h, embedding, tokens[r]);
         for (const auto& layer : layers) {
             Ptr key = layer.kc + offset, value = layer.vc + offset;
-            backend.rms(norm, hidden, layer.input_norm, h, c.eps);
-            backend.packed_linear(query, norm, layer.qw, layer.qb);
-            backend.packed_linear(key, norm, layer.kw, layer.kb);
-            backend.packed_linear(value, norm, layer.vw, layer.vb);
-            backend.rope(query, key, c.nq, c.nk, c.head_dim(), pos, c.theta);
-            backend.attention(context, query, layer.kc, layer.vc, c.nq, c.nk, c.head_dim(), pos + 1);
-            backend.packed_linear(branch, context, layer.ow, nullptr);
-            if (fused) {
-                backend.residual_rms(sum, norm, hidden, branch, layer.post_norm, h, c.eps);
-            } else {
-                backend.add(sum, hidden, branch, h);
-                backend.rms(norm, sum, layer.post_norm, h, c.eps);
+            for (int r = 0; r < rows; ++r)
+                backend.rms(norm + r * h, hidden + r * h, layer.input_norm, h, c.eps);
+            project(query, norm, layer.qw, layer.qb);
+            project(key, norm, layer.kw, layer.kb);
+            project(value, norm, layer.vw, layer.vb);
+            for (int r = 0; r < rows; ++r) {
+                const int position = first_position + r;
+                backend.rope(query + r * h, key + r * k, c.nq, c.nk, c.head_dim(), position, c.theta);
+                backend.attention(context + r * h, query + r * h, layer.kc, layer.vc,
+                                  c.nq, c.nk, c.head_dim(), position + 1);
             }
-            backend.packed_linear(gate, norm, layer.gate_w, nullptr);
-            backend.packed_linear(up, norm, layer.up_w, nullptr);
-            backend.swiglu(gate, gate, up, i);
-            backend.packed_linear(branch, gate, layer.down_w, nullptr);
-            backend.add(hidden, sum, branch, h);
+            project(branch, context, layer.ow);
+            if (fused) {
+                for (int r = 0; r < rows; ++r)
+                    backend.residual_rms(sum + r * h, norm + r * h, hidden + r * h, branch + r * h,
+                                         layer.post_norm, h, c.eps);
+            } else {
+                backend.add(sum, hidden, branch, rows * h);
+                for (int r = 0; r < rows; ++r)
+                    backend.rms(norm + r * h, sum + r * h, layer.post_norm, h, c.eps);
+            }
+            project(gate, norm, layer.gate_w);
+            project(up, norm, layer.up_w);
+            backend.swiglu(gate, gate, up, rows * i);
+            project(branch, gate, layer.down_w);
+            backend.add(hidden, sum, branch, rows * h);
         }
-        if (need_logits) {
-            backend.rms(norm, hidden, final_norm, h, c.eps);
-            backend.packed_linear(logits, norm, head, nullptr);
-            backend.download(host_logits.data(), logits, c.vocab);
-        }
-        ++pos;
+    }
+
+    const std::vector<float>& project_logits(int row) {
+        backend.rms(norm, hidden + row * c.hidden, final_norm, c.hidden, c.eps);
+        backend.packed_linear(logits, norm, head, nullptr);
+        backend.download(host_logits.data(), logits, c.vocab);
+        return host_logits;
     }
 };
 
-Model::Model(Backend& backend, const std::string& weights, int capacity, bool fused)
-    : impl_(std::make_unique<Impl>(backend, weights, capacity, fused)) {}
+Model::Model(Backend& backend, const std::string& weights, int capacity, bool fused, int prefill_chunk)
+    : impl_(std::make_unique<Impl>(backend, weights, capacity, fused, prefill_chunk)) {}
 Model::~Model() = default;
 const std::vector<float>& Model::step(int token) {
-    impl_->forward(token, true);
+    impl_->validate(&token, 1);
+    impl_->forward(&token, 1, impl_->pos);
+    const auto& result = impl_->project_logits(0);
+    ++impl_->pos;
+    return result;
+}
+void Model::prefill_token(int token) {
+    impl_->validate(&token, 1);
+    impl_->forward(&token, 1, impl_->pos);
+    ++impl_->pos;
+}
+const std::vector<float>& Model::prefill(const std::vector<int>& tokens, const LogitsVisitor& visit) {
+    impl_->validate(tokens.data(), tokens.size());
+    for (std::size_t start = 0; start < tokens.size();) {
+        const int rows = static_cast<int>(std::min<std::size_t>(impl_->chunk, tokens.size() - start));
+        impl_->forward(tokens.data() + start, rows, impl_->pos + static_cast<int>(start));
+        start += rows;
+        if (visit) {
+            for (int r = 0; r < rows; ++r) visit(impl_->project_logits(r));
+        } else if (start == tokens.size()) {
+            impl_->project_logits(rows - 1);
+        }
+    }
+    impl_->pos += static_cast<int>(tokens.size());
     return impl_->host_logits;
 }
-void Model::prefill_token(int token) { impl_->forward(token, false); }
 void Model::reset() { impl_->pos = 0; }
 int Model::vocab_size() const { return impl_->c.vocab; }
 

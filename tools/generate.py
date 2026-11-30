@@ -17,7 +17,10 @@ def main():
     parser.add_argument("--chat", action="store_true", help="use the Instruct chat template")
     parser.add_argument("--generate", type=int, default=32, help="maximum completion tokens")
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--prefill-chunk", type=int, help="maximum prompt tokens processed per layer at once")
     args = parser.parse_args()
+    if args.prefill_chunk is not None and args.prefill_chunk < 1:
+        parser.error("--prefill-chunk must be positive")
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
     if args.chat:
         ids = tokenizer.apply_chat_template(
@@ -30,6 +33,8 @@ def main():
         parser.error("prompt must produce at least one token")
     command = [str(args.engine.resolve()), "--model", str(args.model), "--backend", args.backend,
                "--tokens", "-", "--generate", str(args.generate)]
+    if args.prefill_chunk is not None:
+        command.extend(["--prefill-chunk", str(args.prefill_chunk)])
     result = subprocess.run(command, input=",".join(map(str, ids)) + "\n",
                             stdout=subprocess.PIPE, text=True, check=True)
     generated = json.loads(result.stdout)["generated_ids"]

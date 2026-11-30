@@ -1,0 +1,20 @@
+Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name
+29.5,412079697,2688,153303.5,156192.5,140481,163584,5685.1,ampere_s1688gemm_fp16_256x64_ldg8_tn
+18.4,256529063,10752,23858.7,23904.0,21408,27040,688.5,ampere_s16816gemm_fp16_64x64_ldg8_stages_64x5_tn
+12.2,170351521,14336,11882.8,11840.0,1760,39360,5999.7,"qd::kernels::gather_values(float *, const float *, const float *, int, int, int, int)"
+9.6,134696497,14336,9395.7,9312.0,8992,13088,555.1,"void qd::kernels::normalize<(bool)1>(float *, float *, const float *, const float *, const float *, int, float)"
+6.6,91746984,14336,6399.8,6401.0,1952,11136,2698.9,"qd::kernels::scores(float *, const float *, const float *, int, int, int, int)"
+6.6,91532157,14337,6384.3,6304.0,6208,9568,506.9,"void qd::kernels::normalize<(bool)0>(float *, float *, const float *, const float *, const float *, int, float)"
+5.0,69955764,896,78075.6,78113.0,75681,80512,691.3,ampere_s1688gemm_fp16_256x64_ldg8_stages_32x1_tn
+2.3,31946285,14336,2228.4,2209.0,1888,2752,197.0,"qd::kernels::softmax(float *, int)"
+2.2,31018906,14336,2163.7,2144.0,2080,2496,45.1,"qd::kernels::rotate(float *, float *, int, int, int, int, float)"
+2.0,28502245,3136,9088.7,7744.0,4896,24160,6214.9,"qd::kernels::split_half_rows(__half *, float *, const float *, int, int)"
+1.4,19122892,2688,7114.2,7072.0,6592,7744,221.5,void cutlass::Kernel2<cutlass_80_wmma_tensorop_s161616gemm_f16_32x32_128x2_tn_align8>(T1::Params)
+1.3,18319227,1344,13630.4,13536.0,12640,15712,463.0,ampere_s16816gemm_fp16_64x64_sliced1x2_ldg8_stages_64x5_tn
+1.3,17570409,3136,5602.8,3136.0,2016,13824,4581.7,"qd::kernels::combine_half_rows(float *, const float *, const float *, const float *, int, unsigned long)"
+0.6,8019655,3584,2237.6,2272.0,2080,2337,52.5,"void cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, float, float, float, (bool)0, float, float, float, (bool)1, (bool)0, (bool)0, (bool)0>(cublasLt::cublasSplitKParams<T6>, const T4 *, const T10 *, T9 *, T5 *, const T6 *, const T6 *, const T11 *, const T4 *, T11 *, void *, long, T6 *, int *, T6 *, T6 *, const T6 *, const T6 *, const T6 *, const T6 *, const T6 *)"
+0.4,5501727,448,12280.6,12288.0,11936,12704,141.8,"qd::kernels::swiglu(float *, const float *, const float *, int)"
+0.4,5194498,896,5797.4,5856.0,5312,6369,268.5,ampere_s16816gemm_fp16_64x128_ldg8_stages_32x6_tn
+0.2,2179564,1,2179564.0,2179564.0,2179564,2179564,0.0,"void qd::kernels::packed_matvec<__half>(float *, const float *, const T1 *, const float *, const float *, int, int)"
+0.1,1128132,448,2518.2,2528.0,2400,3168,120.7,"qd::kernels::add(float *, const float *, const float *, int)"
+0.1,766662,512,1497.4,1504.0,1248,2272,98.2,"void qd::kernels::unpack_row<__half>(float *, const T1 *, const float *, int)"

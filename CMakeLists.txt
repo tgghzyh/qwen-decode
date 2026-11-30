@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.18)
 project(qwen_decode VERSION 0.1.0 LANGUAGES CXX)
 
 option(QD_CUDA "Build the CUDA backend" OFF)
-option(QD_CUBLAS "Use cuBLAS as the default FP32 CUDA matvec" ON)
+option(QD_CUBLAS "Use cuBLAS for FP32 CUDA matvec and batched FP16/FP32 projections" ON)
 add_library(qd src/cpu.cpp src/model.cpp)
 target_include_directories(qd PUBLIC include)
 target_compile_features(qd PUBLIC cxx_std_17)
