@@ -80,7 +80,8 @@ def check(checkpoint, packed, args, prompt, temp, case):
     for mode in ("fused", "unfused"):
         output_path = temp / f"{mode}.bin"
         command = [str(args.engine.resolve()), "--model", str(packed), "--backend", args.backend,
-                   "--matvec", args.matvec, "--tokens", "-", "--generate", str(args.generate)]
+                   "--matvec", args.matvec, "--tokens", "-", "--generate", str(args.generate),
+                   "--prefill-chunk", str(args.prefill_chunk)]
         input_ids = ",".join(map(str, prompt)) + "\n"
         if mode == "unfused":
             command.append("--unfused")
@@ -95,6 +96,7 @@ def check(checkpoint, packed, args, prompt, temp, case):
         row, token = np.unravel_index(error.argmax(), expected.shape)
         print(json.dumps({"case": case, "family": config["model_type"], "dtype": args.dtype,
                           "backend": args.backend, "mode": mode, "matvec": args.matvec,
+                          "prefill_chunk": args.prefill_chunk,
                           "positions": len(expected), "vocab": expected.shape[1],
                           "max_abs_error": float(error[row, token]), "worst_position": int(row),
                           "worst_token_id": int(token), "atol": args.atol, "rtol": args.rtol,
@@ -117,6 +119,7 @@ def main():
     parser.add_argument("--dtype", choices=DTYPES, help="defaults to the existing export's dtype or fp32")
     parser.add_argument("--tokens", default="11,2,29,4,7,3,54,15")
     parser.add_argument("--generate", type=int, default=4)
+    parser.add_argument("--prefill-chunk", type=int, default=1)
     parser.add_argument("--atol", type=float, default=None)
     parser.add_argument("--rtol", type=float, default=1e-4)
     args = parser.parse_args()
@@ -131,6 +134,8 @@ def main():
         args.dtype = args.dtype or "fp32"
     if args.generate < 0:
         parser.error("--generate must be nonnegative")
+    if args.prefill_chunk < 1:
+        parser.error("--prefill-chunk must be positive")
     if args.atol is None:
         args.atol = 1e-3 if args.checkpoint else 2e-5
     prompt = [int(token) for token in args.tokens.split(",")]

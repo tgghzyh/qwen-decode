@@ -107,15 +107,31 @@ class CliTest(unittest.TestCase):
         prompt = [7, 9]
         args = ("--generate", 3, "--context", 4)
         expected = self.invoke(prompt, *args)["generated_ids"]
-        bench = self.invoke(prompt, *args, "--benchmark", "--repeat", 2)
-        self.assertEqual(bench["generated_ids"], expected)
-        for metric in ("ttft_ms", "itl_ms"):
-            self.assertEqual(len(bench[metric]), 2)
-            self.assertTrue(all(math.isfinite(v) and v >= 0 for v in bench[metric]))
+        for chunk in (1, 2):
+            bench = self.invoke(prompt, *args, "--prefill-chunk", chunk, "--benchmark", "--repeat", 2)
+            self.assertEqual(bench["generated_ids"], expected)
+            self.assertEqual(bench["prefill_chunk"], chunk)
+            for metric in ("ttft_ms", "itl_ms"):
+                self.assertEqual(len(bench[metric]), 2)
+                self.assertTrue(all(math.isfinite(v) and v >= 0 for v in bench[metric]))
+
+    def test_chunked_prefill_causal_logits_and_decode(self):
+        prompt = [11, 4, 9, 2, 8]
+        ids, reference = self.trace(prompt, generate=4)
+        for chunk in (2, 3, len(prompt), 32):
+            with self.subTest(chunk=chunk):
+                flags = ("--prefill-chunk", chunk)
+                generated, rows = self.trace(prompt, *flags, generate=4)
+                self.assertEqual(generated, ids)
+                for row, expected in zip(rows, reference):
+                    self.assert_logits_close(row, expected)
+                for policy in ((), ("--project-all",)):
+                    self.assertEqual(self.invoke(prompt, *flags, *policy, "--generate", 4)["generated_ids"], ids)
 
     def test_invalid_arguments(self):
         for tokens, args in (([VOCAB], ()), ([-1], ()), ([1, 2], ("--context", 1)),
                              ([0], ("--context", LIMIT + 1)), ([0], ("--context", 0)),
+                             ([0], ("--prefill-chunk", 0)), ([0], ("--prefill-chunk", -2)),
                              ([0], ("--benchmark", "--generate", 1))):
             with self.subTest(tokens=tokens, args=args):
                 self.invoke(tokens, *args, fails=True)

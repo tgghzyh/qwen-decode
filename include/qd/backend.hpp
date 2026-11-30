@@ -31,6 +31,14 @@ public:
     virtual void linear(Ptr out, const float* x, const float* weight,
                         const float* bias, int in, int out_dim) = 0;
     virtual void packed_linear(Ptr out, const float* x, const Matrix& w, const float* bias) = 0;
+    // Apply the same weights and optional bias to contiguous token rows.
+    virtual void packed_linear_batch(Ptr out, const float* x, const Matrix& w,
+                                     const float* bias, int batch) {
+        for (int token = 0; token < batch; ++token) {
+            const auto t = static_cast<std::size_t>(token);
+            packed_linear(out + t * w.rows, x + t * w.cols, w, bias);
+        }
+    }
     virtual void embedding(Ptr out, const Matrix& w, int token) = 0;
     virtual void rms(Ptr out, const float* x, const float* weight, int n, float eps) = 0;
     virtual void residual_rms(Ptr sum, Ptr norm, const float* a, const float* b,

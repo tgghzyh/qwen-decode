@@ -2,11 +2,13 @@
 
 qwen-decode 用同一套 C++17 前向计算运行 Qwen2 和 Llama 架构的语言模型。给定官方权重和一段提示词，它在单张 GPU 或 CPU 上建立 KV Cache，再逐个生成 token。二维权重可以用 FP32、FP16 或逐输出通道 INT8 存储，激活、点积累加和 KV Cache 使用 FP32。
 
+**长提示词 prefill。** 单张 A10、同一份 Qwen2.5-7B-Instruct FP16 权重、1024 个输入 token，设置 `--prefill-chunk 32` 后，首 token 延迟从 **31.09 s 降到 3.36 s（9.24 倍）**；随后生成阶段每 token 约 **34.42 ms**。文本生成和原生 CLI 都支持这个开关。[输入长度曲线、显存和复现命令](#长提示词分块预填充)
+
 **单张 A10 上的 7B 对照。** Qwen2.5-7B-Instruct 在相同的 32 个输入、32 个输出 token 下，从 FP16 权重切换到 INT8，解码速度从 **31.7 提升到 55.5 tok/s**，加载及预热后可用显存的降幅由 **14.34 GiB 降至 7.30 GiB**。同一份 7.62 GB 的 INT8 文件也在单张 10 GB RTX 3080 上完成了文本生成，实测 **78.2 tok/s**。[A10 逐轮数据](results/formats/qwen7/compare-qwen7-a10.json) · [RTX 3080 逐轮数据](results/formats/qwen7/compare-qwen7-3080.json)
 
 ## 目录
 
-[模型与运行范围](#模型与运行范围) · [快速开始](#快速开始) · [仓库结构](#仓库结构) · [推理架构](#推理架构) · [命令行参考](#命令行参考) · [性能与量化误差](#性能与量化误差) · [验证与复现](#验证与复现) · [常见问题](#常见问题) · [许可证](#许可证)
+[模型与运行范围](#模型与运行范围) · [快速开始](#快速开始) · [仓库结构](#仓库结构) · [推理架构](#推理架构) · [命令行参考](#命令行参考) · [长提示词分块预填充](#长提示词分块预填充) · [性能与量化误差](#性能与量化误差) · [验证与复现](#验证与复现) · [常见问题](#常见问题) · [许可证](#许可证)
 
 ## 模型与运行范围
 
@@ -18,7 +20,7 @@ qwen-decode 用同一套 C++17 前向计算运行 Qwen2 和 Llama 架构的语�
 
 TinyLlama 是采用 Llama 架构、约 11 亿参数的公开模型。选它来验证模型家族之间能否复用同一条计算路径。两种 Qwen2 模型的 Q/K/V 投影带偏置，TinyLlama 使用无偏置投影。三者按各自配置设置层数、分组查询注意力（GQA）和旋转位置编码（RoPE）。[Qwen 0.5B 配置](https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct/blob/7ae557604adf67be50417f59c2c2f167def9a775/config.json) · [TinyLlama 配置](https://huggingface.co/TinyLlama/TinyLlama-1.1B-Chat-v1.0/blob/fe8a4ea1ffedaf415f4da2f062534de366a451e6/config.json) · [Qwen 7B 配置](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/blob/a09a35458c702b33eeacc393d103063234e8bc28/config.json)
 
-运行时面向 **batch size 1、顺序 prefill、连续 KV Cache、贪心解码**。导出器接受符合实现条件的稠密 Qwen2/Llama 因果语言模型，检查完整因果注意力、SiLU 门控前馈、未缩放的全头 RoPE 和张量形状。上表列出实际用过的 checkpoint。其他变体可以先用 `tools/verify.py` 做数值对照。[导出配置检查](tools/export.py)
+运行时面向 **batch size 1、连续 KV Cache、贪心解码**。提示词支持逐 token 或分块 prefill。导出器接受符合实现条件的稠密 Qwen2/Llama 因果语言模型，检查完整因果注意力、SiLU 门控前馈、未缩放的全头 RoPE 和张量形状。上表列出实际用过的 checkpoint。其他变体可以先用 `tools/verify.py` 做数值对照。[导出配置检查](tools/export.py)
 
 ## 快速开始
 
@@ -36,7 +38,7 @@ cd qwen-decode
 | `qwen-decode` | 接收 token ID 并生成 JSON 的命令行程序。GPU 构建也保留 CPU 后端 |
 | `qd` | 包含模型前向、缓存和后端的 C++ 库，公共接口在 `include/qd/` |
 | `qd-norm-bench` | GPU 构建额外生成的残差加法与 RMSNorm 融合微基准 |
-| `-DQD_CUBLAS=OFF` | 构建使用项目原生矩阵向量乘法内核的 CUDA 版本。默认 GPU 构建允许 FP32 使用 cuBLAS |
+| `-DQD_CUBLAS=OFF` | 使用项目原生矩阵向量乘法内核。默认 GPU 构建允许 cuBLAS 加速 FP32 投影和多行 FP16 投影 |
 
 **A10 / RTX 3080 构建**
 
@@ -93,7 +95,7 @@ python tools/compare_formats.py --engine ./build/qwen-decode --backend cuda --to
 qwen-decode/
 ├── CMakeLists.txt                # qd 库、命令行程序、CUDA 微基准与 CTest 目标
 ├── include/qd/
-│   ├── model.hpp                 # Model 的 prefill_token、step 与 reset 接口
+│   ├── model.hpp                 # Model 的 prefill、prefill_token、step 与 reset 接口
 │   └── backend.hpp               # 后端算子接口和打包矩阵描述 Matrix
 ├── src/
 │   ├── main.cpp                  # 解析参数、生成循环、CPU argmax、计时与 JSON 输出
@@ -132,7 +134,7 @@ flowchart LR
     T["文本提示"] --> G["generate.py 与官方分词器"]
     G -->|token ID| C["C++ 生成循环"]
     P --> M["Model 与各层 KV Cache"]
-    C -->|prefill_token / step| M
+    C -->|prefill / step| M
     M --> B["CPU 或 CUDA 后端"]
     B -->|词表分数| A["CPU 贪心选词"]
     A -->|下一个 token| C
@@ -143,7 +145,7 @@ flowchart LR
 
 **一个 token 如何前向计算。** 每层先对隐藏状态做 RMSNorm 和 Q/K/V 投影，对 Q、K 应用 RoPE。K/V 写进本层缓存的当前位置，查询头按组读取对应 KV 头的历史。注意力输出经过输出投影、残差和归一化，再进入 SwiGLU 前馈与第二次残差加法。默认融合其中的注意力残差加法与下一次 RMSNorm。`Model::step` 返回 CPU 端全词表分数供 argmax 使用。[模型接口](include/qd/model.hpp) · [算子接口](include/qd/backend.hpp)
 
-**提示词如何变成生成序列。** 对前 `P−1` 个提示 token，`prefill_token` 只更新各层状态和 KV Cache。最后一个提示 token 调用 `step`，执行最终归一化和词表投影，选出第一个输出 token。之后每生成一个 token 就沿用同一份缓存。处理下一条独立序列时，`reset` 将缓存位置归零并复用分配好的空间。
+**提示词如何变成生成序列。** `Model::prefill` 按指定块长处理提示词，在各层写入 KV Cache，最后对提示词末位做词表投影。选择首个输出 token 后，生成循环每次调用 `step` 追加一个位置。`reset` 将缓存位置归零，下一条独立序列可以复用已分配的空间。
 
 | 核心算子 | CPU 路径 | CUDA 路径 |
 | --- | --- | --- |
@@ -175,13 +177,50 @@ printf '11,2,29,4\n' | "$ENGINE" --backend "$BACKEND" --model models/qwen-int8.q
 | `--backend cpu\|cuda` | 默认 `cpu`。已构建 CUDA 版本时，显式传 `--backend cuda` 选择 GPU |
 | `--generate G` | C++ CLI 默认生成 1 个 token。`0` 只处理提示词，可用于导出提示词各位置的分数 |
 | `--context N` | 预分配 N 个 KV 位置。默认值为 `P + max(G−1, 0)`，P 为输入 token 数。N 需覆盖本次请求且不超过模型的位置上限 |
-| `--matvec auto\|native` | CUDA 的 FP32 路径默认可使用 cuBLAS，`native` 选择项目内核。FP16 和 INT8 权重使用各自的项目内核 |
+| `--prefill-chunk N` | 每次最多处理 N 个提示 token。默认 1；在 CUDA + cuBLAS 构建中，FP16 或 FP32 权重可用多行 GEMM。文本入口 `tools/generate.py` 同样接受此参数 |
+| `--matvec auto\|native` | `auto` 允许 CUDA 调用 cuBLAS；`native` 选择项目的逐行投影。INT8 权重始终使用原生 GEMV |
 | `--project-all` | 提示词每个位置都做词表投影，供对照末位投影的首 token 延迟 |
 | `--unfused` | 将注意力残差加法和后续 RMSNorm 分开执行，供同权重对照 |
 | `--logits FILE` | 导出无文件头的小端 FP32，形状为 `[P + max(G−1,0), vocab_size]`。导出时会计算所有提示词位置的分数 |
 | `--benchmark --repeat N` | 预热一条完整序列，然后计时 N 次，输出 `ttft_ms`、`itl_ms` 数组。要求至少生成 2 个 token，计时与 logits 导出需分开运行 |
 
 例如，32 个输入 token 加 32 个输出 token 需要 63 个缓存位置。最后一个输出已由前一位置选出，本次请求结束前无需将它再次送入模型。
+
+## 长提示词分块预填充
+
+下表在同一个 Release 二进制中切换块长，固定单张 A10、Qwen2.5-7B-Instruct、FP16 权重和 32 个输出 token。每组预热一次，再运行三次。TTFT 取中位数，decode 速度由每 token 间隔的中位数换算。显存列是进程显存的采样峰值；两次采样之间相隔 100 ms 加上一次 `nvidia-smi` 查询的耗时。[逐轮计时、输入和生成 ID](results/prefill-a10/chunks.json) · [改动前独立构建的基线](results/prefill-a10/baseline.json)
+
+| 输入 token | 逐 token TTFT | 分块 TTFT | TTFT 加速 | Decode，逐 token / 分块（tok/s） | 采样峰值，逐 token / 分块（MiB） |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 926.95 ms | 83.48 ms | 11.10× | 31.72 / 31.71 | 14,928 / 14,946 |
+| 128 | 3,720.90 ms | 331.98 ms | 11.21× | 31.40 / 31.33 | 14,938 / 14,958 |
+| 512 | 15,174.10 ms | 1,472.79 ms | 10.30× | 30.33 / 30.33 | 15,030 / 15,046 |
+| 1024 | 31,092.85 ms | 3,363.70 ms | 9.24× | 29.05 / 29.05 | 15,146 / 15,164 |
+
+![A10 上不同输入长度的首 token 延迟，逐 token 与最多 32 个 token 一块的对照](results/prefill-a10/ttft.png)
+
+**多短的输入值得分块？** 在这份权重和这张 A10 上，最早获益的是 **2 个输入 token**。另启进程后，每组预热一次、再测五次，2-token 输入的 TTFT 中位数从 **60.28 ms 降到 41.68 ms**。只有 1 个输入 token 时，两种设置走相同的单行路径，实测约 31.4 ms。长输入的额外采样显存为 16–20 MiB。图中实点为中位数，阴影为主实验三次测量的范围。[短输入独立复测](results/prefill-a10/short-refinement.json)
+
+同一个提示词中的多个位置共享线性层权重。启用 `--prefill-chunk 32` 后，每层一次投影最多 32 行，Q/K/V、注意力输出和前馈层都可以复用权重。每个位置只读取截至自身的 K/V；下一个块沿用已写入的缓存，最后一个块可以短于 32。常规生成只对提示词末位做词表投影。进入 decode 后每步仍只有一行。
+
+FP16 权重路径把每行 FP32 激活按二次幂缩放，用两个 FP16 数分别表示高位和舍入残差。cuBLAS 计算两部分与权重的乘积，在 FP32 中累加。每段归约最多覆盖 1024 个输入通道，再合并部分和。这项限制来自逐位置的数值对照。完整 K 维一次归约的首版在 66 个位置中有 2 个词表分数超出容差。[初版误差记录](results/prefill-a10/qwen7-accuracy-initial.json) · [分段归约后的同输入对照](results/prefill-a10/qwen7-accuracy-kblock.json)
+
+**时间花在哪里。** 对 512 个输入生成 1 个 token，用 Nsight Systems 单独采集一次 prefill。逐 token 基线在投影内核上累计花了 **14.070 s**，占全部 GPU 内核时间的 **93.8%**。分块后投影降到 **0.837 s**，调用从 **100,353** 次降到 **29,121** 次。注意力仍逐 token 计算，各层合计 **43,008** 次内核调用，占优化后 GPU 内核时间的 **21.1%**。[原版 trace 汇总](results/prefill-a10/baseline_cuda_gpu_kern_sum.csv) · [分块 trace 汇总](results/prefill-a10/chunk32_cuda_gpu_kern_sum.csv)
+
+**数值是否可靠。** 在 A10 上额外固定 66、129、257 个输入 token，逐位置对照原版标量路径和无缓存的 Hugging Face FP32 eager 前向，参考模型使用相同的 FP16 权重。三组覆盖 68,732,928 个词表分数，全部满足 `abs(diff) <= 1e-3 + 1e-4 × abs(reference)`。分块相对 Hugging Face 的最大绝对误差为 **0.000370**，452 个位置的 top-1 均一致。三组各续写 8 个 token，与原版贪心结果逐个相同。另外在 RTX 3080 上以同一方法验证了 TinyLlama-1.1B 的 109 个位置。[66-token 对照](results/prefill-a10/qwen7-accuracy-kblock.json) · [129-token 英文输入](results/prefill-a10/qwen7-accuracy-kblock-129.json) · [257-token 中文与代码输入](results/prefill-a10/qwen7-accuracy-kblock-257.json) · [TinyLlama 对照](results/formats/rtx3080/prefill-llama-fp16.json)
+
+以下命令用同一份导出权重和相同的输入 ID 测两条路径。设置 `MODEL` 为前文导出的 FP16 文件，`GPU` 为一张空闲 A10 的编号。每组独立启动一个进程，预热一条完整序列，随后测量 3 次。TTFT 从处理提示词计到选出首 token。decode 速度取后续 31 个 token 的平均间隔换算，计时区间排除权重加载和分词。
+
+```sh
+MODEL=models/qwen7-fp16.qd
+GPU=0
+python3 tools/prefill_benchmark.py --engine ./build/qwen-decode --model "$MODEL" --gpu "$GPU" \
+    --chunks 32 1 --lengths 32 128 512 1024 1 2 4 8 16 --generate 32 --repeat 3 \
+    --output runs/prefill.json
+python3 tools/plot_prefill.py runs/prefill.json runs/prefill.png --model-label "Qwen2.5-7B-Instruct · FP16"
+```
+
+画图使用 matplotlib。基线编译、Nsight 命令、逐位置校验和四种投影实现的实测比较见[完整实验记录](docs/prefill-benchmark.md)。
 
 ## 性能与量化误差
 

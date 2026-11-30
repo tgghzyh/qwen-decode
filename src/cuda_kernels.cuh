@@ -129,6 +129,47 @@ __global__ void normalize(float* out, float* residual, const float* a,
         out[i] = (fuse_add ? residual[i] : a[i]) * inv * weight[i];
 }
 
+#ifdef QD_CUBLAS
+// Store each FP32 activation row as two FP16 rows. A power-of-two scale
+// keeps the high part representable and the rounding residual above the
+// half underflow range for typical activations, including small RMS values.
+__global__ void split_half_rows(__half* parts, float* exponents, const float* x,
+                                int cols, int batch) {
+    const size_t elements = (size_t)batch * cols;
+    for (size_t token = blockIdx.x; token < batch; token += gridDim.x) {
+        const size_t offset = token * cols;
+        float peak = 0;
+        for (size_t c = threadIdx.x; c < cols; c += blockDim.x)
+            peak = fmaxf(peak, fabsf(x[offset + c]));
+        peak = block_reduce<true>(peak);
+        const int exponent = peak > 0 && isfinite(peak) ? ilogbf(peak) - 10 : 0;
+        if (threadIdx.x == 0) exponents[token] = exponent;
+        for (size_t c = threadIdx.x; c < cols; c += blockDim.x) {
+            const float value = scalbnf(x[offset + c], -exponent);
+            const __half hi = __float2half_rn(value);
+            parts[offset + c] = hi;
+            parts[elements + offset + c] = __float2half_rn(value - __half2float(hi));
+        }
+    }
+}
+
+__global__ void combine_half_rows(float* out, const float* products, const float* exponents,
+                                  const float* bias, int cols, size_t elements) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < elements;
+         i += gridDim.x * (size_t)blockDim.x) {
+        const float sum = products[i] + products[elements + i];
+        const float value = scalbnf(sum, static_cast<int>(exponents[i / cols]));
+        out[i] = bias ? value + bias[i % cols] : value;
+    }
+}
+
+__global__ void add_row_bias(float* out, const float* bias, int cols, size_t elements) {
+    for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < elements;
+         i += gridDim.x * (size_t)blockDim.x)
+        out[i] += bias[i % cols];
+}
+#endif
+
 __global__ void add(float* out, const float* a, const float* b, int n) {
     for (size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x; i < n;
          i += gridDim.x * (size_t)blockDim.x)

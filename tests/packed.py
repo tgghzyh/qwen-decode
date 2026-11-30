@@ -84,14 +84,15 @@ class PackedTest(unittest.TestCase):
         self.weights = Path(folder.name) / "model.qd"
         self.logits = Path(folder.name) / "logits.f32"
 
-    def invoke(self, data):
+    def invoke(self, data, chunk=1):
         self.weights.write_bytes(data)
         return subprocess.run([str(legacy.BINARY), "--model", str(self.weights), "--backend", "cpu",
-                               "--tokens", "0,1,7,3", "--generate", "3", "--logits", str(self.logits)],
+                               "--tokens", "0,1,7,3", "--generate", "3", "--logits", str(self.logits),
+                               "--prefill-chunk", str(chunk)],
                               text=True, capture_output=True, timeout=20)
 
-    def trace(self, data):
-        result = self.invoke(data)
+    def trace(self, data, chunk=1):
+        result = self.invoke(data, chunk)
         self.assertEqual(result.returncode, 0, result.stderr)
         blob = self.logits.read_bytes()
         scores = struct.unpack(f"<{6 * legacy.VOCAB}f", blob)
@@ -103,12 +104,13 @@ class PackedTest(unittest.TestCase):
                 for dtype in (0, 1, 2):
                     with self.subTest(family=family, tied=tied, dtype=dtype):
                         packed, reference = model_pair(family, tied, dtype)
-                        ids, scores = self.trace(packed)
                         expected_ids, expected = self.trace(reference)
-                        self.assertEqual(ids, expected_ids)
-                        for value, target in zip(scores, expected):
-                            self.assertTrue(math.isclose(value, target, abs_tol=2e-5, rel_tol=2e-5),
-                                            (value, target))
+                        for chunk in (1, 3):
+                            ids, scores = self.trace(packed, chunk)
+                            self.assertEqual(ids, expected_ids)
+                            for value, target in zip(scores, expected):
+                                self.assertTrue(math.isclose(value, target, abs_tol=2e-5, rel_tol=2e-5),
+                                                (value, target))
 
     def test_malformed_extended_format(self):
         packed, _ = model_pair(1, True, 2)

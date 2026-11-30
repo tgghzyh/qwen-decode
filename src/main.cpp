@@ -20,7 +20,7 @@ using Clock = std::chrono::steady_clock;
 struct Options {
     std::string weights, backend = "cpu", matvec = "auto", dump;
     std::vector<int> tokens;
-    int generate = 1, capacity = 0, repeats = 1;
+    int generate = 1, capacity = 0, repeats = 1, prefill_chunk = 1;
     bool fused = true, benchmark = false, project_all = false;
 };
 
@@ -45,6 +45,10 @@ Options parse(int argc, char** argv) {
         else if (key == "--backend") o.backend = v;
         else if (key == "--matvec") o.matvec = v;
         else if (key == "--generate") o.generate = nonnegative(v);
+        else if (key == "--prefill-chunk") {
+            o.prefill_chunk = nonnegative(v);
+            if (!o.prefill_chunk) throw std::invalid_argument("--prefill-chunk must be positive");
+        }
         else if (key == "--context") {
             o.capacity = nonnegative(v);
             if (o.capacity == 0) throw std::invalid_argument("context must be positive");
@@ -86,25 +90,23 @@ Sample run(qd::Model& model, const Options& o, std::ofstream* dump) {
     Sample s;
     s.ids.reserve(o.generate);
     model.reset();
-    auto forward = [&](int token) -> const std::vector<float>& {
-        const auto& logits = model.step(token);
-        if (dump) dump->write(reinterpret_cast<const char*>(logits.data()),
-                              static_cast<std::streamsize>(logits.size() * sizeof(float)));
-        return logits;
-    };
-    auto begin = Clock::now();
-    const std::vector<float>* last = nullptr;
-    for (std::size_t i = 0; i < o.tokens.size(); ++i) {
-        if (dump || o.project_all || i + 1 == o.tokens.size())
-            last = &forward(o.tokens[i]);
-        else
-            model.prefill_token(o.tokens[i]);
+    qd::Model::LogitsVisitor visit;
+    if (dump) {
+        visit = [dump](const std::vector<float>& logits) {
+            dump->write(reinterpret_cast<const char*>(logits.data()),
+                        static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        };
+    } else if (o.project_all) {
+        visit = [](const std::vector<float>&) {};
     }
-    if (o.generate) s.ids.push_back(greedy(*last));
+    auto begin = Clock::now();
+    const auto& last = model.prefill(o.tokens, visit);
+    if (o.generate) s.ids.push_back(greedy(last));
     auto first = Clock::now();
     for (int i = 1; i < o.generate; ++i) {
-        auto token = greedy(forward(s.ids.back()));
-        s.ids.push_back(token);
+        const auto& logits = model.step(s.ids.back());
+        if (dump) visit(logits);
+        s.ids.push_back(greedy(logits));
     }
     auto end = Clock::now();
     s.prompt_ms = ms(begin, first);
@@ -118,7 +120,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--help") {
             std::cout << "qwen-decode --model PATH --tokens ID[,ID...]|- [--backend cpu|cuda] "
                          "[--generate N] [--context N] [--unfused] [--logits FILE] "
-                         "[--project-all] [--matvec auto|native] [--benchmark --repeat N]\n";
+                         "[--prefill-chunk N] [--project-all] [--matvec auto|native] "
+                         "[--benchmark --repeat N]\n";
             return 0;
         }
         auto o = parse(argc, argv);
@@ -132,7 +135,8 @@ int main(int argc, char** argv) {
 #endif
         else throw std::invalid_argument("backend unavailable: " + o.backend);
         const auto free_before = o.benchmark ? backend->free_device_bytes() : 0;
-        qd::Model model(*backend, o.weights, o.capacity, o.fused);
+        const int chunk = std::min(o.prefill_chunk, static_cast<int>(o.tokens.size()));
+        qd::Model model(*backend, o.weights, o.capacity, o.fused, chunk);
         for (int id : o.tokens) if (id >= model.vocab_size()) throw std::invalid_argument("token outside vocabulary");
         std::ofstream dump;
         if (!o.dump.empty()) {
@@ -165,6 +169,7 @@ int main(int argc, char** argv) {
         std::cout << std::setprecision(9) << "{\"generated_ids\":";
         array(last.ids);
         if (o.benchmark) {
+            std::cout << ",\"prefill_chunk\":" << chunk;
             std::cout << ",\"ttft_ms\":"; array(ttft);
             std::cout << ",\"itl_ms\":"; array(itl);
             if (free_before && free_warm && free_before >= free_warm)
